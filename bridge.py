@@ -85,10 +85,13 @@ RTSP_BASE = os.getenv("RTSP_BASE", "rtsp://127.0.0.1:8554").rstrip("/")
 CACHE_DIR = Path(os.getenv("CRADLEWISE_CACHE", "/cache"))
 WANT_AUDIO = os.getenv("CRADLEWISE_AUDIO", "1").lower() not in ("0", "false", "no")
 START_TIMEOUT = float(os.getenv("CRADLEWISE_START_TIMEOUT", "120"))
-# No-frame watchdog: if the upstream stalls, or the RTSP publisher stops taking
-# frames, for this long, tear down and reconnect. Keep it under mediamtx's
-# readTimeout (default 10s): mediamtx drops a publisher that goes quiet that long.
-STALL_TIMEOUT = float(os.getenv("CRADLEWISE_STALL_TIMEOUT", "8"))
+# No-frame watchdog: if the upstream sends no video for this long, tear down and
+# reconnect. The crib's video normally pauses for 8s+ at times, so keep it well
+# above that.
+STALL_TIMEOUT = float(os.getenv("CRADLEWISE_STALL_TIMEOUT", "30"))
+# Dead-publish watchdog: if upstream frames keep arriving but the RTSP publisher
+# hasn't taken one for this long, the publish is gone, so reconnect.
+PUBLISH_TIMEOUT = float(os.getenv("CRADLEWISE_PUBLISH_TIMEOUT", "8"))
 RETRY_MIN = float(os.getenv("CRADLEWISE_RETRY_MIN", "5"))
 RETRY_MAX = float(os.getenv("CRADLEWISE_RETRY_MAX", "60"))
 
@@ -330,7 +333,7 @@ class _TimestampTrack(MediaStreamTrack):
 
 
 class _ConsumedTrack(MediaStreamTrack):
-    """Pass-through that records when its consumer last pulled a frame.
+    """Pass-through that counts the frames its consumer has pulled.
 
     aiortc's MediaRecorder muxes from a task nobody awaits. When the RTSP
     publish breaks (mediamtx drops a publisher that's been quiet longer than its
@@ -345,11 +348,11 @@ class _ConsumedTrack(MediaStreamTrack):
     def __init__(self, source: MediaStreamTrack) -> None:
         super().__init__()
         self._source = source
-        self.last_pulled = time.monotonic()
+        self.pulled = 0
 
     async def recv(self) -> VideoFrame:
         frame = await self._source.recv()
-        self.last_pulled = time.monotonic()
+        self.pulled += 1
         return frame
 
 
@@ -357,29 +360,44 @@ async def _watch(
     upstream: MediaStreamTrack,
     published: _ConsumedTrack,
     label: str,
-    timeout: float | None = None,
+    stall_timeout: float | None = None,
+    publish_timeout: float | None = None,
 ) -> str:
     """Block until the session needs a reconnect, and return why.
 
-    ``"stalled"``: no upstream frame for ``timeout`` s. ``"ended"``: the upstream
-    track ended. ``"publish_dead"``: upstream frames still arrive, but the
-    recorder hasn't pulled one for ``timeout`` s, so the RTSP publish is gone.
+    ``"stalled"``: no upstream frame for ``stall_timeout`` s. ``"ended"``: the
+    upstream track ended. ``"publish_dead"``: upstream frames kept arriving for
+    ``publish_timeout`` s without the recorder pulling any, so the publish is gone.
+
+    The publish check counts pulls instead of timing the last one. Timing it
+    would misfire after a normal upstream pause: the first frame after the pause
+    can reach this loop before the recorder pulls it, and the last pull would
+    then look as old as the pause. The clock here only starts once a frame
+    arrives and the pull count hasn't moved, so a pause can't feed it.
     """
-    timeout = STALL_TIMEOUT if timeout is None else timeout
+    stall = STALL_TIMEOUT if stall_timeout is None else stall_timeout
+    publish = PUBLISH_TIMEOUT if publish_timeout is None else publish_timeout
+    seen = published.pulled
+    unpulled_since: float | None = None
     while True:
         try:
-            await asyncio.wait_for(upstream.recv(), timeout=timeout)
+            await asyncio.wait_for(upstream.recv(), timeout=stall)
         except TimeoutError:
-            _LOG.warning("[%s] No frame for %ss — assuming stalled; reconnecting", label, timeout)
+            _LOG.warning("[%s] No frame for %ss — assuming stalled; reconnecting", label, stall)
             return "stalled"
         except Exception as err:  # noqa: BLE001 — track ended / PC failed
             _LOG.info("[%s] Upstream track ended: %s", label, err)
             return "ended"
-        idle = time.monotonic() - published.last_pulled
-        if idle > timeout:
+        now = time.monotonic()
+        if published.pulled != seen:
+            seen = published.pulled
+            unpulled_since = None
+        elif unpulled_since is None:
+            unpulled_since = now
+        elif now - unpulled_since > publish:
             _LOG.warning(
                 "[%s] RTSP publisher took no frame for %.0fs — publish dropped; reconnecting",
-                label, idle,
+                label, now - unpulled_since,
             )
             return "publish_dead"
 
