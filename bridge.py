@@ -44,6 +44,7 @@ import logging
 import os
 import re
 import signal
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -84,8 +85,10 @@ RTSP_BASE = os.getenv("RTSP_BASE", "rtsp://127.0.0.1:8554").rstrip("/")
 CACHE_DIR = Path(os.getenv("CRADLEWISE_CACHE", "/cache"))
 WANT_AUDIO = os.getenv("CRADLEWISE_AUDIO", "1").lower() not in ("0", "false", "no")
 START_TIMEOUT = float(os.getenv("CRADLEWISE_START_TIMEOUT", "120"))
-# No-frame watchdog: if the upstream stalls this long, tear down and reconnect.
-STALL_TIMEOUT = float(os.getenv("CRADLEWISE_STALL_TIMEOUT", "30"))
+# No-frame watchdog: if the upstream stalls, or the RTSP publisher stops taking
+# frames, for this long, tear down and reconnect. Keep it under mediamtx's
+# readTimeout (default 10s): mediamtx drops a publisher that goes quiet that long.
+STALL_TIMEOUT = float(os.getenv("CRADLEWISE_STALL_TIMEOUT", "8"))
 RETRY_MIN = float(os.getenv("CRADLEWISE_RETRY_MIN", "5"))
 RETRY_MAX = float(os.getenv("CRADLEWISE_RETRY_MAX", "60"))
 
@@ -326,6 +329,61 @@ class _TimestampTrack(MediaStreamTrack):
         return stamped
 
 
+class _ConsumedTrack(MediaStreamTrack):
+    """Pass-through that records when its consumer last pulled a frame.
+
+    aiortc's MediaRecorder muxes from a task nobody awaits. When the RTSP
+    publish breaks (mediamtx drops a publisher that's been quiet longer than its
+    readTimeout), ``mux()`` raises, that task dies without a log line, and the
+    recorder just stops pulling. The upstream keeps flowing, so a no-frame
+    watchdog on the upstream never fires and the stream stays down. Wrapping
+    the recorder's video input in this lets ``_watch`` see that it stopped.
+    """
+
+    kind = "video"
+
+    def __init__(self, source: MediaStreamTrack) -> None:
+        super().__init__()
+        self._source = source
+        self.last_pulled = time.monotonic()
+
+    async def recv(self) -> VideoFrame:
+        frame = await self._source.recv()
+        self.last_pulled = time.monotonic()
+        return frame
+
+
+async def _watch(
+    upstream: MediaStreamTrack,
+    published: _ConsumedTrack,
+    label: str,
+    timeout: float | None = None,
+) -> str:
+    """Block until the session needs a reconnect, and return why.
+
+    ``"stalled"``: no upstream frame for ``timeout`` s. ``"ended"``: the upstream
+    track ended. ``"publish_dead"``: upstream frames still arrive, but the
+    recorder hasn't pulled one for ``timeout`` s, so the RTSP publish is gone.
+    """
+    timeout = STALL_TIMEOUT if timeout is None else timeout
+    while True:
+        try:
+            await asyncio.wait_for(upstream.recv(), timeout=timeout)
+        except TimeoutError:
+            _LOG.warning("[%s] No frame for %ss — assuming stalled; reconnecting", label, timeout)
+            return "stalled"
+        except Exception as err:  # noqa: BLE001 — track ended / PC failed
+            _LOG.info("[%s] Upstream track ended: %s", label, err)
+            return "ended"
+        idle = time.monotonic() - published.last_pulled
+        if idle > timeout:
+            _LOG.warning(
+                "[%s] RTSP publisher took no frame for %.0fs — publish dropped; reconnecting",
+                label, idle,
+            )
+            return "publish_dead"
+
+
 def _pin_encoder_size(recorder: MediaRecorder, width: int, height: int) -> None:
     """Fix the video encoder's output size to the source before recording starts.
 
@@ -391,7 +449,8 @@ async def _stream_session(
             # Stamp between the relay and the recorder, so only the published
             # copy is drawn on (the stall monitor below keeps the raw frames).
             video_track = _TimestampTrack(video_track, TIMESTAMP_POSITION)
-        recorder.addTrack(video_track)
+        published = _ConsumedTrack(video_track)
+        recorder.addTrack(published)
         stamp = f" (timestamp {TIMESTAMP_POSITION})" if TIMESTAMP_POSITION else ""
         if WANT_AUDIO and video.audio_track is not None:
             recorder.addTrack(relay.subscribe(video.audio_track))
@@ -409,19 +468,11 @@ async def _stream_session(
         _pin_encoder_size(recorder, src_w, src_h)
         await recorder.start()
 
-        # Block until the upstream feed ends or stalls. We watch our own relay
-        # consumer (the relay fans frames out, so this doesn't steal from the
-        # recorder) with a no-frame watchdog for hung sessions.
+        # Block until the upstream feed ends or stalls, or the publish dies. We
+        # watch our own relay consumer (the relay fans frames out, so this
+        # doesn't steal from the recorder) plus the recorder's pull time.
         monitor = relay.subscribe(track)
-        while True:
-            try:
-                await asyncio.wait_for(monitor.recv(), timeout=STALL_TIMEOUT)
-            except asyncio.TimeoutError:
-                _LOG.warning("[%s] No frame for %ss — assuming stalled; reconnecting", label, STALL_TIMEOUT)
-                return
-            except Exception as err:  # noqa: BLE001 — track ended / PC failed
-                _LOG.info("[%s] Upstream track ended: %s", label, err)
-                return
+        await _watch(monitor, published, label)
     finally:
         if recorder is not None:
             with contextlib.suppress(Exception):

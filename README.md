@@ -61,7 +61,7 @@ Images are published to `ghcr.io/ljmerza/cradlewise-rtsp-bridge`
 | `RTSP_ALLOW_ANONYMOUS` | *(off)* | `true` serves the streams to anyone, no password. Logs a loud warning on every start. Mutually exclusive with `RTSP_READ_*`. |
 | `RTSP_BASE` | `rtsp://127.0.0.1:8554` | RTSP server base; each crib publishes to `<RTSP_BASE>/cradlewise_<baby_name>`. Don't put credentials in it. |
 | `CRADLEWISE_START_TIMEOUT` | `120` | Seconds to wait for the first video track. |
-| `CRADLEWISE_STALL_TIMEOUT` | `30` | Reconnect if no frame arrives for this long. |
+| `CRADLEWISE_STALL_TIMEOUT` | `8` | Reconnect if no frame arrives, or the RTSP publish stops taking frames, for this long. Keep it under mediamtx's `readTimeout` (10s). |
 | `LOG_LEVEL` | `INFO` | Python log level. |
 
 ### RTSP authentication
